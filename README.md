@@ -7,9 +7,11 @@
 [![license](https://img.shields.io/npm/l/hardrail.svg)](LICENSE)
 
 A small, dependency-free toolkit for building production AI agents in
-TypeScript — budget guardrails, reliable structured output, typed tool calling
-with schema validation, and tenant-safe retrieval. Extracted from real client
-work and released for anyone building agents to use, break, and improve.
+TypeScript — budget guardrails, streaming agent loops (`agentStream`),
+structured output in the loop, parallel & hardened tool execution, context
+window compaction, composable subagents (`agentAsTool`), and tenant-safe
+retrieval — zero runtime dependencies. Extracted from real client work and
+released for anyone building agents to use, break, and improve.
 
 **Status:** actively maintained, and will keep growing. See
 [CHANGELOG.md](CHANGELOG.md) for what's shipped, the [Modules](#modules) table
@@ -105,12 +107,12 @@ const budget = new Budget({ maxTokens: 4000, maxCostUsd: 0.2 });
 const run = await agentRun({ llm, tools: [multiply], system, maxSteps: 6, budget });
 
 run.text;       // → "6 times 7 is 42." — the same string agent() would return
-run.stopReason; // "final" | "step_limit" | "stopped_by_callback" | "aborted" | "budget_exceeded" | "loop_detected" | "approval_required"
+run.stopReason; // "final" | "step_limit" | "stopped_by_callback" | "aborted" | "budget_exceeded" | "loop_detected" | "approval_required" | "output_validation_failed"
 run.costUsd;    // billed or estimated cost of the run's model calls
 run.usage;      // { input, output, cost } summed over every model call
 run.toolErrors; // calls the model got wrong (the loop kept going and let it correct)
 run.steps;      // per model call, in order:
-//   { index, ms, usage, costUsd, text, toolCalls: [{ id, name, ok, ms, skipped?, denied? }] }
+//   { index, ms, usage, costUsd, text, toolCalls: [{ id, name, ok, ms, skipped?, denied?, timedOut?, truncated? }] }
 ```
 
 Each step's `costUsd` is the difference in `budget.spent.cost` before and after
@@ -234,21 +236,185 @@ After a run that stopped with `"stopped_by_callback"` or `"approval_required"`,
 the last assistant message may have tool calls with no results. Passing that
 history back is fine: the next run settles those calls before it calls the model.
 
+## Streaming
+
+`agentStream(opts)` runs the full agent loop — tools, `Budget`,
+`maxIdenticalToolCalls`, `needsApproval` pause-and-resume, `context`, and
+`schema` — and yields typed `AgentStreamEvent`s as each step unfolds:
+
+```ts
+import { agentStream, Budget } from "hardrail";
+
+const stream = agentStream({
+  llm,
+  tools: [multiply],
+  system: "Use the multiply tool for arithmetic.",
+  budget: new Budget({ maxTokens: 4000, maxCostUsd: 0.2 }),
+});
+
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(event.text);
+  if (event.type === "tool_call_start") console.log("→", event.name, event.args);
+}
+
+const run = await stream.result(); // full AgentRun report
+```
+
+Events emitted in order: `step_start`, `context_compacted` (when compaction
+runs), `text_delta`, `tool_call_delta`, `tool_call_start`, `tool_call_end`,
+`step_end`, and `done` (carrying the full `AgentRun` report). Calling
+`await stream.result()` resolves to the same `AgentRun` whether you drain the
+async iterable or await it directly.
+
+Underneath, `createOpenAICompatible` and `createAnthropic` implement
+`llm.streamEvents(messages, opts)` (also exposed standalone as
+`openAIStreamEvents`, `anthropicStreamEvents`, and `streamLLMReply`). Both
+providers reassemble streamed tool calls and capture streamed token usage and
+provider-billed cost — via `stream_options: { include_usage: true }` on
+OpenAI-compatible APIs and `message_start` / `message_delta` on Anthropic — so
+`Budget` meters streamed runs as accurately as non-streamed ones. Any
+`complete`-only mock `LLM` still works with `agentStream` automatically.
+
+## Structured output in the agent loop
+
+Pass a Zod-compatible `schema` (anything with `safeParse`) or a `validate`
+predicate directly to `agent()`, `agentRun()`, or `agentStream()`:
+
+```ts
+import { agent, agentRun } from "hardrail";
+import { z } from "zod";
+
+const Summary = z.object({ total: z.number(), explanation: z.string() });
+
+// agent() returns Promise<T> directly (throws on "output_validation_failed"):
+const result = await agent({
+  llm,
+  tools: [multiply],
+  system: "Compute the total and return JSON.",
+  schema: Summary,
+  structuredAttempts: 2, // optional, defaults to 2
+});
+
+// agentRun() returns run.output: T | undefined (or stopReason: "output_validation_failed"):
+const run = await agentRun({ llm, tools: [multiply], system, schema: Summary });
+if (run.stopReason === "final") run.output; // typed as { total: number; explanation: string } | undefined
+```
+
+The agent uses tools freely first. Once it answers without tool calls,
+`hardrail` strips markdown fences, parses JSON, validates against `schema`, and
+on a miss re-asks with the exact validation error. Every retry counts as a
+normal step and is metered against `Budget`. If attempts run out, `agentRun()`
+stops with `stopReason: "output_validation_failed"` and `outputValidationError`,
+while `agent()` throws. Standalone `structured()` also accepts `budget?: Budget`.
+
+## Parallel & hardened tools
+
+A `Tool` can bound its own runtime and output size and receive an `AbortSignal`:
+
+```ts
+const fetchOrder = defineTool<{ id: string }>({
+  name: "fetch_order",
+  description: "Fetch an order record",
+  parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  timeoutMs: 3000,
+  maxOutputChars: 8000,
+  run: async ({ id }, context) => {
+    // context?: { signal?: AbortSignal; callId?: string }
+    const res = await fetch(`https://api.example.com/orders/${id}`, { signal: context?.signal });
+    return res.json();
+  },
+});
+```
+
+On `AgentOptions`:
+
+- `toolConcurrency` runs independent tool calls within a step concurrently while
+  recording tool results and `ToolCallReport`s in deterministic call order.
+- `toolTimeoutMs` and `maxToolOutputChars` set loop-wide defaults when a tool
+  does not specify its own `timeoutMs` or `maxOutputChars`.
+
+A call that exceeds its timeout or output cap is flagged on `ToolCallReport`
+with `timedOut: true` or `truncated: true`.
+
+## Context window guardrails
+
+Long tool-heavy runs blow past context limits or rack up quadratic input-token
+bills. Pass `context` on `AgentOptions` to compact history automatically before
+each model call:
+
+```ts
+const run = await agentRun({
+  llm,
+  tools: [fetchOrder],
+  system,
+  context: {
+    maxInputTokens: 16_000,
+    keepLastTurns: 4,          // optional
+    maxToolResultChars: 2000,  // optional
+    summarize: async (evicted) => `Earlier summary (${evicted.length} messages)`, // optional
+  },
+});
+
+run.contextCompactions; // number of compactions performed
+```
+
+Compaction runs in two stages: Stage 1 prunes bulky older tool results in-place;
+if the history is still over `maxInputTokens`, Stage 2 evicts whole atomic turn
+groups — never splitting an `assistant` message's tool calls from their `tool`
+results, keeping OpenAI and Anthropic histories valid — and inserts a compaction
+summary. `compactMessages`, `estimateTokens`, and `estimateMessagesTokens` are
+also exported standalone.
+
+## Subagents
+
+`agentAsTool` wraps an agent loop as a typed
+`Tool<{ task: string; context?: string }, SubagentToolResult<T>>`:
+
+```ts
+import { agentAsTool, agentRun, Budget } from "hardrail";
+
+const budget = new Budget({ maxTokens: 20_000, maxCostUsd: 0.5 });
+
+const researcher = agentAsTool({
+  name: "research",
+  description: "Look up facts and return a concise brief.",
+  llm,
+  system: "You are a research subagent.",
+  tools: [fetchOrder],
+  budget,
+  maxSteps: 5,
+});
+
+const run = await agentRun({
+  llm,
+  tools: [researcher],
+  system: "Delegate order lookups to research.",
+  budget,
+});
+```
+
+Sharing a `Budget` instance bounds the parent and every subagent under one hard
+ceiling. Parent `AbortSignal`s and tool timeouts propagate automatically to
+cancel nested subagent runs.
+
 ## Modules
 
 | Module | What it does |
 |---|---|
-| `agent()` | The loop: system → model → execute tool calls → append → repeat, capped by `maxSteps` + `Budget` |
-| `agentRun()` | The same loop, returning the answer plus a report: per-step timing, tokens, cost and tool calls, total usage/cost, and why it stopped |
-| `structured()` | JSON out of an LLM, validated, self-corrected on miss (strip fences, re-ask with the error) |
+| `agent()` | The loop: system → model → execute tool calls → append → repeat, capped by `maxSteps` + `Budget`; supports `schema` for typed output |
+| `agentRun()` | The same loop, returning the answer (and typed `output` when `schema` is set) plus a report: per-step timing, tokens, cost, tool calls, `contextCompactions`, and why it stopped |
+| `agentStream()` | Streaming agent loop yielding typed `AgentStreamEvent`s (`step_start`, `context_compacted`, `text_delta`, `tool_call_delta`, `tool_call_start`, `tool_call_end`, `step_end`, `done`) and `await stream.result()` |
+| `agentAsTool()` | Wrap an agent loop as a typed `Tool<{ task: string; context?: string }, SubagentToolResult<T>>` with shared `Budget` and cancellation propagation |
+| `structured()` | JSON out of an LLM, validated, self-corrected on miss (strip fences, re-ask with the error), with optional `budget?: Budget` |
+| `compactMessages` / `estimateTokens` / `estimateMessagesTokens` | Two-stage context window compaction (tool-result pruning + atomic turn eviction) and token estimation |
 | `needsApproval` / `approveToolCall` / `approvals` | Human-in-the-loop: gate a tool behind an approval, asked inline or by pausing the run and resuming it later |
-| `defineTool` / `executeTool` | Typed tool registry; the library never trusts model-supplied shapes — JSON validity *and* the declared JSON Schema are both enforced before `run()` sees a call |
+| `defineTool` / `executeTool` | Typed tool registry with `timeoutMs`, `maxOutputChars`, `AbortSignal` context, and JSON + JSON Schema validation before `run()` sees a call |
 | `validateSchema` | The zero-dependency JSON Schema validator behind tool argument checking — usable standalone |
 | `rag` (`chunk`, `retrieve`, `inMemoryStore`, `groundPrompt`) | Pluggable vector store + deterministic chunker; search is scoped per tenant |
 | `Budget` / `retry` | Token + cost ceilings, exponential backoff with jitter |
 | `env` / `redact` | Type-safe env parsing with secret-stripping and redaction |
 | `createOpenAICompatible` / `createAnthropic` | fetch-based providers — no SDK dependency |
-| `stream()` / `streamToString` | SSE streaming for both providers, parsed with `fetch` + `ReadableStream` |
+| `stream()` / `streamEvents()` / `streamToString` | SSE text and rich event streaming (`openAIStreamEvents`, `anthropicStreamEvents`, `streamLLMReply`) with tool-call reassembly and usage/cost metering |
 
 ## How it compares
 
@@ -301,7 +467,7 @@ compiles the package on install (under pnpm 10, allow it with
 `"pnpm": { "onlyBuiltDependencies": ["hardrail"] }`):
 
 ```bash
-npm i github:pedrojimenezdev/hardrail#v0.5.0
+npm i github:pedrojimenezdev/hardrail#v0.6.0
 ```
 
 Requires Node.js 20 or newer. It ships both ES modules (`import`) and CommonJS
@@ -310,8 +476,7 @@ before `require()` of ES modules was supported.
 
 ## Contributing
 
-This project is built in the open and maintained for the community — bug
-reports, feature ideas, and pull requests are all welcome.
+`hardrail` is created and maintained by [@pedrojimenezdev](https://github.com/pedrojimenezdev) — bug reports, feature ideas, and pull requests are welcome.
 
 ### Development
 
@@ -350,6 +515,10 @@ in the matrix so the suite is genuinely verified against the oldest supported No
   and should stay that way.
 - Open small, focused PRs against `dev`. They're easier to review and easier
   to revert if something's wrong.
+
+## Author
+
+Created and maintained by **Pedro Jimenez** ([@pedrojimenezdev](https://github.com/pedrojimenezdev)).
 
 ## License
 

@@ -1,13 +1,15 @@
 import type { LLM, ChatMessage, LLMReply } from "../llm.ts";
 import type { Tool } from "../tools.ts";
 import type { Budget } from "../budget.ts";
+import type { ParseSchema, Validator } from "../structured.ts";
+import type { ContextCompactionReport, ContextGuardOptions } from "../context.ts";
 import type { RepeatedToolCall } from "./loop-guard.ts";
 import type { ToolApproval, ToolApprovalRequest } from "./approval.ts";
 
 // The public shapes of the agent loop: what goes in (`AgentOptions`) and what
-// `agentRun()` hands back (`AgentRun` and its parts).
+// `agentRun()` / `agentStream()` hands back (`AgentRun`, `AgentStream` and their parts).
 
-export interface AgentOptions {
+export interface AgentOptions<TOutput = unknown> {
   llm: LLM;
   tools?: Tool<any, unknown>[];
   /** Max model→tool→model iterations (default 8). A runaway agent is a bill. */
@@ -43,14 +45,28 @@ export interface AgentOptions {
    * for each of its `pendingApprovals`. Takes priority over `approveToolCall`.
    */
   approvals?: Record<string, ToolApproval>;
-  /** Forwarded to every model call, and checked before each step. */
+  /** Forwarded to every model call and tool execution, and checked before each step. */
   signal?: AbortSignal;
+  /** A Zod-compatible schema for structured final output (takes precedence over `validate`). */
+  schema?: ParseSchema<TOutput>;
+  /** Predicate validator for structured final output (ignored when `schema` is set). */
+  validate?: Validator<TOutput>;
+  /** Max structured-output validation attempts when the model answers without tool calls (default 2). Must be an integer >= 1. */
+  structuredAttempts?: number;
+  /** Max concurrent tool calls within a single step (default 1). Must be an integer >= 1 or `Infinity`. */
+  toolConcurrency?: number;
+  /** Default per-call timeout in milliseconds for tools without their own `timeoutMs`. */
+  toolTimeoutMs?: number;
+  /** Default output character ceiling for tools without their own `maxOutputChars`. */
+  maxToolOutputChars?: number;
+  /** Context window compaction guardrails applied before each model call. */
+  context?: ContextGuardOptions;
 }
 
 export interface ToolCallReport {
   name: string;
   /** False when the tool was unknown, the arguments failed parsing or schema
-   *  validation, `run()` threw, or the call was denied or skipped. */
+   *  validation, `run()` threw or timed out, or the call was denied or skipped. */
   ok: boolean;
   /** Wall-clock time spent executing the call. */
   ms: number;
@@ -62,6 +78,10 @@ export interface ToolCallReport {
   /** Set when the call needed an approval and was denied. Such a call has
    *  `ok: false` and `ms: 0` and is not counted in `toolErrors`. */
   denied?: true;
+  /** Set when the call exceeded its execution timeout. Counted in `toolErrors`. */
+  timedOut?: true;
+  /** Set when the call's output was truncated to `maxOutputChars`. */
+  truncated?: true;
 }
 
 export interface RunStep {
@@ -81,10 +101,10 @@ export interface RunStep {
 
 /** Why the loop ended. */
 export type StopReason =
-  /** The model answered without tool calls. */
+  /** The model answered without tool calls (and passed structured validation if configured). */
   | "final"
-  /** The last allowed step still had tool calls; the reply's text was returned as-is.
-   *  With `maxSteps: 0` the model is never called and the text is empty. */
+  /** The last allowed step still had tool calls (or failed structured output with attempts left);
+   *  the reply's text was returned as-is. With `maxSteps: 0` the model is never called and the text is empty. */
   | "step_limit"
   /** `onStep` returned true. */
   | "stopped_by_callback"
@@ -106,9 +126,12 @@ export type StopReason =
    *  waiting ones are in `pendingApprovals`, unanswered in `messages`. Takes
    *  priority over the step limit. Resume by passing `messages` back with
    *  `approvals`. */
-  | "approval_required";
+  | "approval_required"
+  /** Structured output validation (`schema` or `validate`) failed and exhausted
+   *  `structuredAttempts`; see `outputValidationError`. */
+  | "output_validation_failed";
 
-export interface AgentRun {
+export interface AgentRun<TOutput = unknown> {
   /** The final answer. Empty unless `stopReason` is `"final"` or `"step_limit"`. */
   text: string;
   steps: RunStep[];
@@ -119,7 +142,7 @@ export interface AgentRun {
   costUsd: number;
   stopReason: StopReason;
   /** Number of tool calls that failed — unknown tool, bad arguments, schema
-   *  mismatch, or the tool's own `run()` throwing. The model sees each failure
+   *  mismatch, timeout, or the tool's own `run()` throwing. The model sees each failure
    *  in the message history as `{ ok: false }` and can correct on the next turn.
    *  Calls the loop guard skipped and calls that were denied are not counted. */
   toolErrors: number;
@@ -142,4 +165,24 @@ export interface AgentRun {
    *  each one this run settled before its first model call. They belong to no
    *  step, and their failures count in `toolErrors`. */
   resumedToolCalls?: ToolCallReport[];
+  /** Parsed & validated structured output when `schema` or `validate` succeeded. */
+  output?: TOutput;
+  /** Validation failure detail when structured output failed. */
+  outputValidationError?: string;
+  /** Number of pre-step context compactions performed when `context` is configured. */
+  contextCompactions?: number;
+}
+
+export type AgentStreamEvent<TOutput = unknown> =
+  | { type: "step_start"; step: number }
+  | { type: "context_compacted"; step: number; report: ContextCompactionReport }
+  | { type: "text_delta"; step: number; text: string }
+  | { type: "tool_call_delta"; step: number; index: number; id?: string; name?: string; argumentsDelta: string }
+  | { type: "tool_call_start"; step: number | "resumed"; id: string; name: string; args: Record<string, unknown> }
+  | { type: "tool_call_end"; step: number | "resumed"; report: ToolCallReport; result: unknown }
+  | { type: "step_end"; step: number; stepReport: RunStep }
+  | { type: "done"; run: AgentRun<TOutput> };
+
+export interface AgentStream<TOutput = unknown> extends AsyncIterable<AgentStreamEvent<TOutput>> {
+  result(): Promise<AgentRun<TOutput>>;
 }
