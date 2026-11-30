@@ -43,8 +43,15 @@
     "rag",
     "tool-calling",
     "structured-output",
+    "streaming",
+    "subagents",
+    "guardrails",
     "typescript"
   ],
+  "author": {
+    "name": "Pedro Jimenez",
+    "url": "https://github.com/pedrojimenezdev"
+  },
   "license": "MIT",
   "engines": {
     "node": ">=20"

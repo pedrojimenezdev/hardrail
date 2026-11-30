@@ -41,6 +41,11 @@ export interface LLMCallOptions {
   signal?: AbortSignal;
 }
 
+export type LLMStreamEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "tool_call_delta"; index: number; id?: string; name?: string; argumentsDelta: string }
+  | { type: "reply"; reply: LLMReply };
+
 export interface LLM {
   /** Single completion against a message list. */
   complete(messages: ChatMessage[], opts?: LLMCallOptions): Promise<LLMReply>;
@@ -50,6 +55,11 @@ export interface LLM {
    * calls are not streamed, use `complete` when you need them.
    */
   stream?(messages: ChatMessage[], opts?: LLMCallOptions): AsyncIterable<string>;
+  /**
+   * Structured SSE event stream: yields text deltas, incremental tool call
+   * deltas, and a final `reply` event carrying full text, tool calls, and usage.
+   */
+  streamEvents?(messages: ChatMessage[], opts?: LLMCallOptions): AsyncIterable<LLMStreamEvent>;
 }
 
 /** Collect a stream into the single string it would have produced. */
@@ -126,6 +136,226 @@ export async function* anthropicDeltas(chunks: AsyncIterable<Uint8Array | string
   }
 }
 
+function formatStreamError(prefix: string, errObj: unknown): string {
+  if (typeof errObj === "string") return `${prefix}: ${errObj}`;
+  if (errObj && typeof errObj === "object") {
+    const record = errObj as { message?: unknown; type?: unknown };
+    const type = typeof record.type === "string" && record.type ? record.type : undefined;
+    const message = typeof record.message === "string" && record.message ? record.message : undefined;
+    if (type && message) return `${prefix} (${type}): ${message}`;
+    if (message) return `${prefix}: ${message}`;
+    if (type) return `${prefix}: ${type}`;
+    return `${prefix}: ${JSON.stringify(errObj)}`;
+  }
+  return `${prefix}: ${String(errObj)}`;
+}
+
+/**
+ * OpenAI-compatible SSE → structured events: text deltas, incremental tool call
+ * deltas, and a final `reply` carrying accumulated text, toolCalls, and usage.
+ */
+export async function* openAIStreamEvents(
+  chunks: AsyncIterable<Uint8Array | string>,
+): AsyncGenerator<LLMStreamEvent> {
+  let text = "";
+  const toolSlots = new Map<number, ToolCallResult>();
+  let usage: LLMReply["usage"];
+
+  for await (const payload of sseData(chunks)) {
+    if (payload === "[DONE]") break;
+    const data = parseJson(payload);
+    if (!data) continue;
+    if (data.error) {
+      throw new Error(formatStreamError("LLM stream error", data.error));
+    }
+
+    // With stream_options.include_usage, the final usage chunk often has choices: [].
+    if (
+      data.usage &&
+      typeof data.usage === "object" &&
+      (typeof data.usage.prompt_tokens === "number" || typeof data.usage.completion_tokens === "number")
+    ) {
+      usage = {
+        input: data.usage.prompt_tokens ?? 0,
+        output: data.usage.completion_tokens ?? 0,
+        ...(typeof data.usage.cost === "number" ? { cost: data.usage.cost } : {}),
+      };
+    }
+
+    const delta = data.choices?.[0]?.delta;
+    if (!delta) continue;
+
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      text += delta.content;
+      yield { type: "text_delta", text: delta.content };
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx: number = tc.index ?? 0;
+        let slot = toolSlots.get(idx);
+        if (!slot) {
+          slot = { id: "", name: "", arguments: "" };
+          toolSlots.set(idx, slot);
+        }
+        if (tc.id) slot.id = tc.id;
+        if (tc.function?.name) slot.name += tc.function.name;
+        if (tc.function?.arguments) slot.arguments += tc.function.arguments;
+        yield {
+          type: "tool_call_delta",
+          index: idx,
+          ...(tc.id ? { id: tc.id } : {}),
+          ...(tc.function?.name ? { name: tc.function.name } : {}),
+          argumentsDelta: tc.function?.arguments ?? "",
+        };
+      }
+    }
+  }
+
+  const toolCalls = toolSlots.size
+    ? [...toolSlots.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
+    : undefined;
+  const reply: LLMReply = {
+    text,
+    ...(toolCalls ? { toolCalls } : {}),
+    ...(usage ? { usage } : {}),
+  };
+  yield { type: "reply", reply };
+}
+
+/**
+ * Anthropic SSE → structured events: text deltas, `tool_use` / `input_json_delta`
+ * tool call deltas, and a final `reply` carrying accumulated text, toolCalls, and usage.
+ */
+export async function* anthropicStreamEvents(
+  chunks: AsyncIterable<Uint8Array | string>,
+): AsyncGenerator<LLMStreamEvent> {
+  let text = "";
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let sawUsage = false;
+  const toolEntries: {
+    id: string;
+    name: string;
+    arguments: string;
+    initialInput?: Record<string, unknown>;
+  }[] = [];
+  const blockToToolOrdinal = new Map<number, number>();
+
+  for await (const payload of sseData(chunks)) {
+    if (payload === "[DONE]") break;
+    const event = parseJson(payload);
+    if (!event) continue;
+    if (event.type === "error" || event.error) {
+      throw new Error(formatStreamError("Anthropic stream error", event.error ?? event));
+    }
+    if (event.type === "message_stop") break;
+
+    if (event.type === "message_start") {
+      if (typeof event.message?.usage?.input_tokens === "number") {
+        inputTokens = event.message.usage.input_tokens;
+        sawUsage = true;
+      }
+      continue;
+    }
+
+    if (event.type === "content_block_start") {
+      if (event.content_block?.type === "tool_use") {
+        const toolOrdinal = toolEntries.length;
+        const blockIndex = typeof event.index === "number" ? event.index : toolOrdinal;
+        const id: string = event.content_block.id ?? "";
+        const name: string = event.content_block.name ?? "";
+        const rawInput = event.content_block.input;
+        const initialInput =
+          rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && Object.keys(rawInput).length > 0
+            ? (rawInput as Record<string, unknown>)
+            : undefined;
+        toolEntries.push({ id, name, arguments: "", initialInput });
+        blockToToolOrdinal.set(blockIndex, toolOrdinal);
+        yield {
+          type: "tool_call_delta",
+          index: toolOrdinal,
+          id,
+          name,
+          argumentsDelta: "",
+        };
+      }
+      continue;
+    }
+
+    if (event.type === "content_block_delta") {
+      if (typeof event.delta?.text === "string" && event.delta.text.length > 0) {
+        text += event.delta.text;
+        yield { type: "text_delta", text: event.delta.text };
+      } else if (event.delta?.type === "input_json_delta" && typeof event.delta.partial_json === "string") {
+        const blockIndex = typeof event.index === "number" ? event.index : 0;
+        const toolOrdinal = blockToToolOrdinal.get(blockIndex);
+        if (toolOrdinal !== undefined) {
+          toolEntries[toolOrdinal].arguments += event.delta.partial_json;
+          yield {
+            type: "tool_call_delta",
+            index: toolOrdinal,
+            argumentsDelta: event.delta.partial_json,
+          };
+        }
+      }
+      continue;
+    }
+
+    if (event.type === "message_delta") {
+      if (typeof event.usage?.input_tokens === "number") {
+        inputTokens = event.usage.input_tokens;
+        sawUsage = true;
+      }
+      if (typeof event.usage?.output_tokens === "number") {
+        outputTokens = event.usage.output_tokens;
+        sawUsage = true;
+      }
+    }
+  }
+
+  const toolCalls: ToolCallResult[] | undefined = toolEntries.length
+    ? toolEntries.map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        arguments: entry.arguments === "" ? JSON.stringify(entry.initialInput ?? {}) : entry.arguments,
+      }))
+    : undefined;
+
+  const reply: LLMReply = {
+    text,
+    ...(toolCalls ? { toolCalls } : {}),
+    ...(sawUsage ? { usage: { input: inputTokens, output: outputTokens } } : {}),
+  };
+  yield { type: "reply", reply };
+}
+
+/**
+ * Stream structured events from any `LLM`, falling back to `complete` when the
+ * provider or mock does not implement `streamEvents`.
+ */
+export async function* streamLLMReply(
+  llm: LLM,
+  messages: ChatMessage[],
+  opts?: LLMCallOptions,
+): AsyncGenerator<LLMStreamEvent> {
+  if (llm.streamEvents) {
+    let text = "";
+    let sawReply = false;
+    for await (const event of llm.streamEvents(messages, opts)) {
+      if (event.type === "text_delta") text += event.text;
+      if (event.type === "reply") sawReply = true;
+      yield event;
+    }
+    if (!sawReply) yield { type: "reply", reply: { text } };
+    return;
+  }
+
+  const reply = await llm.complete(messages, opts);
+  if (reply.text) yield { type: "text_delta", text: reply.text };
+  yield { type: "reply", reply };
+}
+
 /** A fetch-based client for the OpenAI-compatible chat completions API
  *  (DeepSeek, OpenRouter, vLLM, and OpenAI itself all speak this). */
 export function createOpenAICompatible(opts: {
@@ -174,6 +404,20 @@ export function createOpenAICompatible(opts: {
     return body;
   };
 
+  const openStream = async (body: Record<string, unknown>, signal?: AbortSignal) => {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { ...headers, accept: "text/event-stream" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    }
+    if (!res.body) throw new Error("LLM stream: response had no body");
+    return readBody(res.body);
+  };
+
   return {
     async complete(messages, o) {
       const res = await fetch(endpoint, {
@@ -208,17 +452,16 @@ export function createOpenAICompatible(opts: {
     },
 
     async *stream(messages, o) {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { ...headers, accept: "text/event-stream" },
-        body: JSON.stringify({ ...buildBody(messages, o), stream: true }),
-        signal: o?.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-      }
-      if (!res.body) throw new Error("LLM stream: response had no body");
-      yield* openAIDeltas(readBody(res.body));
+      yield* openAIDeltas(await openStream({ ...buildBody(messages, o), stream: true }, o?.signal));
+    },
+
+    async *streamEvents(messages, o) {
+      yield* openAIStreamEvents(
+        await openStream(
+          { ...buildBody(messages, o), stream: true, stream_options: { include_usage: true } },
+          o?.signal,
+        ),
+      );
     },
   };
 }
@@ -331,6 +574,20 @@ export function createAnthropic(opts: { apiKey: string; model: string }): LLM {
     return body;
   };
 
+  const openStream = async (body: Record<string, unknown>, signal?: AbortSignal) => {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { ...headers, accept: "text/event-stream" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Anthropic HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    }
+    if (!res.body) throw new Error("Anthropic stream: response had no body");
+    return readBody(res.body);
+  };
+
   return {
     async complete(messages, o) {
       const res = await fetch(endpoint, {
@@ -357,17 +614,11 @@ export function createAnthropic(opts: { apiKey: string; model: string }): LLM {
     },
 
     async *stream(messages, o) {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { ...headers, accept: "text/event-stream" },
-        body: JSON.stringify({ ...buildBody(messages, o), stream: true }),
-        signal: o?.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Anthropic HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-      }
-      if (!res.body) throw new Error("Anthropic stream: response had no body");
-      yield* anthropicDeltas(readBody(res.body));
+      yield* anthropicDeltas(await openStream({ ...buildBody(messages, o), stream: true }, o?.signal));
+    },
+
+    async *streamEvents(messages, o) {
+      yield* anthropicStreamEvents(await openStream({ ...buildBody(messages, o), stream: true }, o?.signal));
     },
   };
 }
