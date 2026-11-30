@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractJson, structured } from "../src/structured.ts";
+import { Budget } from "../src/budget.ts";
+import {
+  STRUCTURED_SYSTEM_SUFFIX,
+  extractJson,
+  parseStructuredReply,
+  resolveValidator,
+  structured,
+  structuredCorrectionPrompt,
+} from "../src/structured.ts";
 import type { LLM } from "../src/llm.ts";
 
 test("extractJson strips fences and prose", () => {
@@ -144,4 +152,96 @@ test("structured refuses a call with neither schema nor validate", async () => {
       }),
     /pass either a `schema` or a `validate` function/,
   );
+});
+
+test("structured tracks token usage on budget across retries and stops when ceiling is reached", async () => {
+  const budget = new Budget({ maxTokens: 20 });
+  let calls = 0;
+  const llm: LLM = {
+    async complete() {
+      calls++;
+      return calls === 1
+        ? { text: "not json", usage: { input: 6, output: 4 } }
+        : { text: '{"name":"Pedro","age":30}', usage: { input: 6, output: 4 } };
+    },
+  };
+
+  const value = await structured<User>(llm, {
+    system: "Return a user.",
+    messages: (system) => [{ role: "system", content: system }],
+    schema: fakeUserSchema(),
+    budget,
+  });
+  assert.deepEqual(value, { name: "Pedro", age: 30 });
+  assert.equal(calls, 2);
+  assert.equal(budget.spent.input, 12);
+  assert.equal(budget.spent.output, 8);
+
+  // Now budget is at 20 / 20 — a further structured() call must throw before calling llm.complete.
+  let calledAfterCeiling = false;
+  await assert.rejects(
+    () =>
+      structured<User>(
+        {
+          async complete() {
+            calledAfterCeiling = true;
+            return { text: '{"name":"Pedro","age":30}' };
+          },
+        },
+        {
+          system: "s",
+          messages: (system) => [{ role: "system", content: system }],
+          schema: fakeUserSchema(),
+          budget,
+        },
+      ),
+    /Budget exceeded: 20 tokens >= 20/,
+  );
+  assert.equal(calledAfterCeiling, false);
+});
+
+test("structured throws on retry if first attempt exhausted the budget", async () => {
+  const budget = new Budget({ maxTokens: 15 });
+  let calls = 0;
+  const llm: LLM = {
+    async complete() {
+      calls++;
+      return { text: '{"name":"Pedro"}', usage: { input: 10, output: 10 } };
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      structured<User>(llm, {
+        system: "s",
+        messages: (system) => [{ role: "system", content: system }],
+        schema: fakeUserSchema(),
+        attempts: 3,
+        budget,
+      }),
+    /Budget exceeded: 20 tokens >= 15/,
+  );
+  assert.equal(calls, 1);
+});
+
+test("resolveValidator, parseStructuredReply, structuredCorrectionPrompt, and STRUCTURED_SYSTEM_SUFFIX work as reusable helpers", () => {
+  const validate = resolveValidator<User>({ schema: fakeUserSchema() });
+
+  const ok = parseStructuredReply('```json\n{"name":"Ada","age":36}\n```', validate);
+  assert.deepEqual(ok, { ok: true, value: { name: "Ada", age: 36 } });
+
+  const badJson = parseStructuredReply("{bad", validate);
+  assert.equal(badJson.ok, false);
+  if (!badJson.ok) assert.match(badJson.error, /^not valid JSON \(/);
+
+  const badShape = parseStructuredReply('{"name":"Ada"}', validate);
+  assert.deepEqual(badShape, { ok: false, error: "age: Expected number" });
+
+  const fallback = parseStructuredReply("{}", () => ({ ok: false }));
+  assert.deepEqual(fallback, { ok: false, error: "failed validation" });
+
+  const prompt = structuredCorrectionPrompt("age: Expected number");
+  assert.match(prompt, /age: Expected number/);
+  assert.match(prompt, /Return ONLY a corrected JSON value\./);
+  assert.match(STRUCTURED_SYSTEM_SUFFIX, /Response rules: return ONLY a single valid JSON value/);
 });

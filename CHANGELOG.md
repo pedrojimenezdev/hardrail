@@ -5,6 +5,63 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-30
+
+### Added
+
+- **Streaming agent loop (`agentStream`) and rich provider streaming (`streamEvents`).**
+  `agentStream(opts)` runs the full agent loop (tools, `Budget`,
+  `maxIdenticalToolCalls`, `needsApproval` pause-and-resume, `context`, and
+  `schema`) and yields typed `AgentStreamEvent`s (`step_start`,
+  `context_compacted`, `text_delta`, `tool_call_delta`, `tool_call_start`,
+  `tool_call_end`, `step_end`, `done`), plus `await stream.result()` for the
+  full `AgentRun` report. `createOpenAICompatible` and `createAnthropic` now
+  implement `llm.streamEvents(messages, opts)` (also exported standalone as
+  `openAIStreamEvents`, `anthropicStreamEvents`, and `streamLLMReply`),
+  reassembling streamed tool calls and capturing streamed token usage and
+  provider-billed cost (`stream_options: { include_usage: true }` on
+  OpenAI-compatible APIs, `message_start` / `message_delta` on Anthropic) so
+  `Budget` meters streamed runs accurately. `complete`-only mocks still work
+  with `agentStream` automatically.
+
+- **Structured output in the agent loop (`schema` / `validate`).**
+  `agent()`, `agentRun()`, and `agentStream()` accept a Zod-compatible `schema`
+  (`safeParse`) or `validate` predicate (with optional `structuredAttempts`,
+  default `2`). The agent uses tools freely first; once it answers without tool
+  calls, `hardrail` strips markdown fences, parses JSON, validates against
+  `schema`, and re-asks with the exact validation error on a miss — each retry
+  counted as a normal step and metered against `Budget`. `agent({ ..., schema })`
+  returns `Promise<T>` directly and throws on `"output_validation_failed"`;
+  `agentRun({ ..., schema })` returns `run.output: T | undefined` or stops with
+  `stopReason: "output_validation_failed"` and `outputValidationError`.
+  Standalone `structured()` also accepts `budget?: Budget`.
+
+- **Parallel and hardened tool execution.**
+  `Tool` now supports `timeoutMs?: number`, `maxOutputChars?: number`, and
+  `run(args, context?: { signal?: AbortSignal; callId?: string })`.
+  `AgentOptions` adds `toolConcurrency?: number` (running independent tool
+  calls in a step concurrently while recording results and `ToolCallReport`s in
+  deterministic call order), `toolTimeoutMs?: number`, and
+  `maxToolOutputChars?: number`. `ToolCallReport` flags `timedOut?: true` and
+  `truncated?: true`.
+
+- **Context window guardrails (`context` & `compactMessages`).**
+  `AgentOptions.context` (`{ maxInputTokens, keepLastTurns?, maxToolResultChars?, summarize? }`)
+  runs two-stage compaction before each model call: Stage 1 prunes bulky older
+  tool results in-place; Stage 2 evicts whole atomic turn groups (never
+  splitting `assistant` tool calls from their `tool` results, keeping OpenAI
+  and Anthropic histories valid) and inserts a compaction summary. Reported via
+  `run.contextCompactions`. `compactMessages`, `estimateTokens`, and
+  `estimateMessagesTokens` are also exported standalone.
+
+- **Composable subagents (`agentAsTool`).**
+  `agentAsTool({ name, description, llm, system, tools, budget, maxSteps, schema, ... })`
+  wraps an agent loop as a typed
+  `Tool<{ task: string; context?: string }, SubagentToolResult<T>>`. Sharing a
+  `Budget` instance bounds parent and subagents under one hard ceiling, and
+  parent `AbortSignal`s / tool timeouts automatically cancel nested subagent
+  runs.
+
 ## [0.5.0] - 2026-11-03
 
 ### Added
@@ -173,6 +230,7 @@ First release under the `railguard` name.
 - **README** rewritten around the problem railguard solves, with a copy-pasteable
   quickstart and honest positioning against LangChain and the raw provider SDKs.
 
+[0.6.0]: https://github.com/pedrojimenezdev/hardrail/releases/tag/v0.6.0
 [0.5.0]: https://github.com/pedrojimenezdev/hardrail/releases/tag/v0.5.0
 [0.4.0]: https://github.com/pedrojimenezdev/hardrail/releases/tag/v0.4.0
 [0.3.0]: https://github.com/pedrojimenezdev/hardrail/releases/tag/v0.3.0
